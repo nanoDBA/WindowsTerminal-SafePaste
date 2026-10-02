@@ -309,6 +309,10 @@ Describe "Keybinding Management" {
             # Test with actions
             $rootWithActions = [PSCustomObject]@{ actions = @() }
             Get-KeybindPropertyName -root $rootWithActions | Should -Be "actions"
+
+            # Current Terminal has both action definitions and key mappings.
+            $rootWithBoth = [PSCustomObject]@{ actions = @(); keybindings = @() }
+            Get-KeybindPropertyName -root $rootWithBoth | Should -Be "keybindings"
             
             # Test with keybindings
             $rootWithKeybindings = [PSCustomObject]@{ keybindings = @() }
@@ -363,6 +367,16 @@ Describe "Keybinding Management" {
             $script:TestRoot.actions.Count | Should -Be 1  # Should not add duplicate
             $script:TestRoot.actions[0].command | Should -Be "paste"
         }
+
+        It "Should add an id entry for an empty modern keybindings array" {
+            $script:TestRoot = [PSCustomObject]@{ actions = @(); keybindings = @() }
+
+            Upsert-Keybind -root $script:TestRoot -keys "ctrl+shift+v" -commandValue "paste" -Override $true
+
+            $script:TestRoot.keybindings.Count | Should -Be 1
+            $script:TestRoot.keybindings[0].id | Should -Be "Terminal.PasteFromClipboard"
+            $script:TestRoot.keybindings[0].keys | Should -Be "ctrl+shift+v"
+        }
     }
     
     Context "Unbind-Key" {
@@ -406,10 +420,12 @@ Describe "Keybinding Management" {
             $initialKeybindingCount = $script:TestRoot.keybindings.Count
             Unbind-Key -root $script:TestRoot -keys "ctrl+v"
             
-            # Should remove from keybindings array
-            $script:TestRoot.keybindings.Count | Should -Be ($initialKeybindingCount - 1)
+            # Keep an explicit null mapping so Terminal's default Ctrl+V does
+            # not become active again.
+            $script:TestRoot.keybindings.Count | Should -Be $initialKeybindingCount
             $pasteKeybinding = $script:TestRoot.keybindings | Where-Object { $_.keys -eq "ctrl+v" }
-            $pasteKeybinding | Should -BeNullOrEmpty
+            $pasteKeybinding | Should -Not -BeNullOrEmpty
+            $pasteKeybinding.id | Should -BeNullOrEmpty
         }
     }
 }
@@ -689,6 +705,86 @@ Describe "Integration Tests" {
             $settings = $content | ConvertFrom-Json
             $settings.multiLinePasteWarning | Should -Be $false
             $settings.largePasteWarning | Should -Be $false
+            $settings.'warning.multiLinePaste' | Should -Be 'never'
+            $settings.'warning.largePaste' | Should -Be $false
+        }
+
+        It "Should patch current separate keybindings without duplicating action definitions" {
+            $script:ValidWTSettings.WithSeparateKeybindings | Out-File -FilePath $script:TestWTSettings -Encoding UTF8
+            Mock -CommandName 'ShouldProcess' { $true }
+
+            { Patch-WTSettingsFile -Path $script:TestWTSettings } | Should -Not -Throw
+
+            $settings = (Get-Content -LiteralPath $script:TestWTSettings -Raw) | ConvertFrom-Json
+            $settings.actions.Count | Should -Be 2
+            $settings.keybindings | Where-Object { $_.keys -eq 'ctrl+v' } | ForEach-Object { $_.id | Should -BeNullOrEmpty }
+            ($settings.keybindings | Where-Object { $_.keys -eq 'ctrl+shift+v' }).id | Should -Be 'Terminal.PasteFromClipboard'
+            ($settings.keybindings | Where-Object { $_.keys -eq 'ctrl+shift+a' }).id | Should -Be 'Terminal.SelectAll'
+        }
+
+        It "Should preserve custom current keybindings in conservative mode" {
+            $script:ValidWTSettings.WithSeparateKeybindings | Out-File -FilePath $script:TestWTSettings -Encoding UTF8
+            $oldConservative = $script:Conservative
+            try {
+                $script:Conservative = $true
+                Mock -CommandName 'ShouldProcess' { $true }
+                { Patch-WTSettingsFile -Path $script:TestWTSettings } | Should -Not -Throw
+            } finally {
+                $script:Conservative = $oldConservative
+            }
+
+            $settings = (Get-Content -LiteralPath $script:TestWTSettings -Raw) | ConvertFrom-Json
+            ($settings.keybindings | Where-Object { $_.keys -eq 'ctrl+shift+v' }).id | Should -Be 'paste-action'
+            @($settings.keybindings | Where-Object { $_.keys -eq 'ctrl+shift+a' }).Count | Should -Be 1
+        }
+
+        It "Should execute the public function when invoked as a script file" {
+            $scriptPath = Join-Path $script:TestDir 'Set-TerminalPaste.ps1'
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\Set-TerminalPaste.ps1') -Destination $scriptPath
+
+            $localAppData = Join-Path $script:TestDir 'LocalAppData'
+            $settingsDirectory = Join-Path $localAppData 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState'
+            New-Item -ItemType Directory -Path $settingsDirectory -Force | Out-Null
+            $settingsPath = Join-Path $settingsDirectory 'settings.json'
+            '{"actions":[],"keybindings":[],"profiles":{"list":[]}}' | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+            $beforeHash = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash
+
+            $shellPath = if ($PSVersionTable.PSEdition -eq 'Core') {
+                Join-Path $PSHOME 'pwsh.exe'
+            } else {
+                Join-Path $PSHOME 'powershell.exe'
+            }
+            $escapedScriptPath = $scriptPath.Replace("'", "''")
+            $command = "& '$escapedScriptPath' -WhatIf -PatchPowerShellProfiles:`$false"
+            $previousLocalAppData = $env:LOCALAPPDATA
+            try {
+                $env:LOCALAPPDATA = $localAppData
+                $output = & $shellPath -NoProfile -Command $command 2>&1 | Out-String
+            } finally {
+                $env:LOCALAPPDATA = $previousLocalAppData
+            }
+
+            $output | Should -Match 'Windows Terminal Safe Paste Configuration'
+            $output | Should -Match 'What if:'
+            (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash | Should -Be $beforeHash
+            @(Get-ChildItem -LiteralPath $script:TestDir -Filter 'WindowsTerminal_SafePaste_Changes_*.txt' -Recurse).Count | Should -Be 0
+        }
+
+        It "Should keep script and function parameters aligned" {
+            $scriptPath = Join-Path $PSScriptRoot '..\Set-TerminalPaste.ps1'
+            $tokens = $null
+            $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+            $parseErrors | Should -BeNullOrEmpty
+
+            $scriptParameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+            $functionAst = $ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-TerminalPaste'
+            }, $true)
+            $functionParameters = @($functionAst.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+
+            (Compare-Object -ReferenceObject $scriptParameters -DifferenceObject $functionParameters).Count | Should -Be 0
         }
         
         It "Should handle rollback correctly" {
@@ -743,4 +839,3 @@ Describe "Integration Tests" {
         }
     }
 }
-

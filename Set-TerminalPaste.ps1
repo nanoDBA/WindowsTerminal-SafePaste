@@ -22,6 +22,27 @@
 # SOFTWARE.
 # ------------------------------------------------------------------------------
 
+# These script parameters mirror Set-TerminalPaste so the file works both as
+# a CLI entry point and as a dot-sourced function library. Keep them aligned;
+# the Pester suite checks the two public parameter lists for drift.
+[CmdletBinding(SupportsShouldProcess=$true, ConfirmImpact='Medium')]
+param(
+  [switch] $AllTerminalSettings,
+  [switch] $AllPowerShellProfiles,
+
+  [switch] $Rollback,
+  [string] $BackupFile,
+
+  [switch] $Conservative,
+
+  [bool] $DisablePasteWarnings      = $true,
+  [bool] $UnbindCtrlVInTerminal     = $true,
+  [bool] $EnsureCtrlShiftVPaste     = $true,
+  [bool] $EnsureCtrlShiftASelectAll  = $true,
+
+  [bool] $PatchPowerShellProfiles   = $true
+)
+
 
 # Script-scoped defaults so helpers can be used independently
 [switch]$script:Conservative = $false
@@ -160,8 +181,8 @@ function Restore-FromBackup {
   }
   if ((ShouldProcess -Target $TargetPath -Action "Restore from $src")) {
     Copy-Item -LiteralPath $src -Destination $TargetPath -Force
-    Write-Host "RESTORED: $TargetPath" -ForegroundColor Green
-    Write-Host "  FROM:   $src" -ForegroundColor DarkGray
+    Write-Information "RESTORED: $TargetPath" -InformationAction Continue
+    Write-Information "  FROM:   $src" -InformationAction Continue
   }
 }
 
@@ -367,11 +388,23 @@ function Ensure-KeybindArray {
 
 function Get-KeybindPropertyName {
   param($root)
-  if ($root.PSObject.Properties.Name -contains 'actions') { return 'actions' }
+  # Current Windows Terminal keeps action definitions and key mappings in
+  # separate collections.  Prefer the mapping collection whenever it exists;
+  # otherwise we retain support for the older embedded-actions schema.
   if ($root.PSObject.Properties.Name -contains 'keybindings') { return 'keybindings' }
+  if ($root.PSObject.Properties.Name -contains 'actions') { return 'actions' }
   # Create modern property if neither exists
   $root | Add-Member -NotePropertyName actions -NotePropertyValue @() -Force
   'actions'
+}
+
+function ConvertTo-TerminalActionId {
+  param($commandValue)
+
+  if ($commandValue -eq 'paste') { return 'Terminal.PasteFromClipboard' }
+  if ($commandValue -eq 'selectAll') { return 'Terminal.SelectAll' }
+  if ($commandValue -eq 'unbound') { return $null }
+  return $commandValue
 }
 
 function Get-KeysFromEntry($entry) {
@@ -426,10 +459,7 @@ function Upsert-Keybind {
       $alreadyCorrect = $false
       if ($hasId) {
         # Newer format: convert command value to Terminal.* format if needed
-        $targetId = if ($commandValue -eq 'paste') { 'Terminal.PasteFromClipboard' }
-                   elseif ($commandValue -eq 'selectAll') { 'Terminal.SelectAll' }
-                   elseif ($commandValue -eq 'unbound') { $null }
-                   else { $commandValue }
+        $targetId = ConvertTo-TerminalActionId $commandValue
         # Handle both null and empty string (JSON parsing converts null to empty string)
         $currentId = if ([string]::IsNullOrEmpty($e.id)) { $null } else { $e.id }
         $expectedId = $targetId
@@ -445,16 +475,17 @@ function Upsert-Keybind {
       if ($Override) {
         # Prefer 'id' format if it exists, otherwise use 'command'
         if ($hasId) {
-          $targetId = if ($commandValue -eq 'paste') { 'Terminal.PasteFromClipboard' }
-                     elseif ($commandValue -eq 'selectAll') { 'Terminal.SelectAll' }
-                     elseif ($commandValue -eq 'unbound') { $null }
-                     else { $commandValue }
+          $targetId = ConvertTo-TerminalActionId $commandValue
           $e.id = $targetId
         } elseif ($hasCommand) {
           $e.command = $commandValue
         } else {
-          # No existing format, add 'command' for backward compatibility
-          $e | Add-Member -NotePropertyName command -NotePropertyValue $commandValue -Force
+          if ($prop -eq 'keybindings') {
+            $e | Add-Member -NotePropertyName id -NotePropertyValue (ConvertTo-TerminalActionId $commandValue) -Force
+          } else {
+            # No existing format, add 'command' for backward compatibility
+            $e | Add-Member -NotePropertyName command -NotePropertyValue $commandValue -Force
+          }
         }
         if ($e.PSObject.Properties.Name -contains 'keys') {
           $e.keys = $keys
@@ -472,7 +503,7 @@ function Upsert-Keybind {
   if (-not $found -and -not $alreadyCorrect) {
     # Create new entry using appropriate format
     # Check if existing entries use 'id' format (newer) or 'command' format (older)
-    $useIdFormat = $false
+    $useIdFormat = ($prop -eq 'keybindings' -and ($root.PSObject.Properties.Name -contains 'actions'))
     foreach ($existingEntry in $root.$prop) {
       if ($null -ne $existingEntry -and ($existingEntry -is [PSCustomObject])) {
         if ($existingEntry.PSObject.Properties.Name -contains 'id') {
@@ -483,11 +514,7 @@ function Upsert-Keybind {
     }
     
     if ($useIdFormat) {
-      $targetId = if ($commandValue -eq 'paste') { 'Terminal.PasteFromClipboard' }
-                 elseif ($commandValue -eq 'selectAll') { 'Terminal.SelectAll' }
-                 elseif ($commandValue -eq 'unbound') { $null }
-                 else { $commandValue }
-      $newEntry = [pscustomobject]@{ id = $targetId; keys = $keys }
+      $newEntry = [pscustomobject]@{ id = (ConvertTo-TerminalActionId $commandValue); keys = $keys }
     } else {
       $newEntry = [pscustomobject]@{ command = $commandValue; keys = $keys }
     }
@@ -503,22 +530,57 @@ function Unbind-Key {
   $want = Normalize-Key $keys
   $touched = $false
 
-  # Handle the NEW format: separate 'keybindings' array (maps keys to action ids)
-  # This is the format where keybindings are separate from actions
-  if ($root.PSObject.Properties.Name -contains 'keybindings' -and $root.keybindings -is [System.Array]) {
-    # Remove entries from keybindings array that match the key
-    $newKeybindings = @($root.keybindings | Where-Object {
-      if ($null -eq $_ -or -not ($_ -is [PSCustomObject])) { return $true }
-      $ekeys = Get-KeysFromEntry $_
-      -not ($ekeys -contains $want)
-    })
-    if ($newKeybindings.Count -ne $root.keybindings.Count) {
-      $root.keybindings = $newKeybindings
-      $touched = $true
+  # Current Windows Terminal resolves defaults and custom actions through the
+  # separate keybindings array.  Removing a matching mapping is not enough:
+  # the default Ctrl+V binding would become active again.  Keep an explicit
+  # null/unbound mapping in place instead.
+  if ($root.PSObject.Properties.Name -contains 'keybindings') {
+    Ensure-KeybindArray -root $root -propertyName 'keybindings'
+
+    for ($i=0; $i -lt $root.keybindings.Count; $i++) {
+      $e = $root.keybindings[$i]
+      if ($null -eq $e -or -not ($e -is [PSCustomObject])) { continue }
+
+      $ekeys = Get-KeysFromEntry $e
+      if ($ekeys -contains $want) {
+        if ($e.PSObject.Properties.Name -contains 'id') {
+          $e.id = $null
+        } elseif ($e.PSObject.Properties.Name -contains 'command') {
+          $e.command = 'unbound'
+        } else {
+          $e | Add-Member -NotePropertyName id -NotePropertyValue $null -Force
+        }
+        if ($e.PSObject.Properties.Name -contains 'keys') {
+          $e.keys = $keys
+        } else {
+          $e | Add-Member -NotePropertyName keys -NotePropertyValue $keys -Force
+        }
+        $root.keybindings[$i] = $e
+        $touched = $true
+      }
     }
+
+    if (-not $touched) {
+      $useIdFormat = ($root.PSObject.Properties.Name -contains 'actions')
+      foreach ($existingEntry in $root.keybindings) {
+        if ($null -ne $existingEntry -and ($existingEntry -is [PSCustomObject]) -and
+            ($existingEntry.PSObject.Properties.Name -contains 'id')) {
+          $useIdFormat = $true
+          break
+        }
+      }
+
+      if ($useIdFormat) {
+        $newEntry = [pscustomobject]@{ id = $null; keys = $keys }
+      } else {
+        $newEntry = [pscustomobject]@{ command = 'unbound'; keys = $keys }
+      }
+      $root.keybindings = @($root.keybindings) + $newEntry
+    }
+    return
   }
 
-  # Handle the OLD format: 'actions' array with embedded keys (or standalone keybindings)
+  # Older Terminal versions embed key mappings in the actions collection.
   $prop = Get-KeybindPropertyName -root $root
   Ensure-KeybindArray -root $root -propertyName $prop
 
@@ -596,7 +658,7 @@ function Patch-WTSettingsFile {
   $bak = $null
   if ((ShouldProcess -Target $Path -Action "Create backup before modifying")) {
     $bak = Backup-File -Path $Path
-    Write-Host "NOTE: Settings will be written as normalized JSON (comments/formatting removed). Backup: $bak" -ForegroundColor Yellow
+    Write-Information "NOTE: Settings will be written as normalized JSON (comments/formatting removed). Backup: $bak" -InformationAction Continue
   }
 
   # Track changes for report
@@ -605,8 +667,14 @@ function Patch-WTSettingsFile {
   if ($script:DisablePasteWarnings) {
     $root | Add-Member -NotePropertyName multiLinePasteWarning -NotePropertyValue $false -Force
     $root | Add-Member -NotePropertyName largePasteWarning     -NotePropertyValue $false -Force
+    # Current Terminal versions use dotted warning keys; retain the legacy
+    # names above for older versions that still read them.
+    $root | Add-Member -NotePropertyName 'warning.multiLinePaste' -NotePropertyValue 'never' -Force
+    $root | Add-Member -NotePropertyName 'warning.largePaste'     -NotePropertyValue $false -Force
     $changeList += "Set multiLinePasteWarning = false"
     $changeList += "Set largePasteWarning = false"
+    $changeList += "Set warning.multiLinePaste = never"
+    $changeList += "Set warning.largePaste = false"
   }
 
   if ($script:UnbindCtrlVInTerminal) {
@@ -643,7 +711,7 @@ function Patch-WTSettingsFile {
   # 1. Validate JSON is syntactically valid
   if (-not (Test-JsonValidity -Json $json)) {
     Write-Error "Our edits produced invalid JSON. This is a bug in the script. Aborting to prevent corruption."
-    if ($bak) { Write-Host "Backup preserved at: $bak" -ForegroundColor Yellow }
+    if ($bak) { Write-Information "Backup preserved at: $bak" -InformationAction Continue }
     throw "Generated JSON is invalid. File NOT modified.$(if ($bak) { " Backup: $bak" })"
   }
   
@@ -653,20 +721,20 @@ function Patch-WTSettingsFile {
     # Use strict mode here - if we broke the structure, abort
     if (-not (Test-WTSettingsStructure -root $roundTrip -StrictMode $true)) {
       Write-Error "Our edits broke the settings structure. This is a bug in the script. Aborting."
-      if ($bak) { Write-Host "Backup preserved at: $bak" -ForegroundColor Yellow }
+      if ($bak) { Write-Information "Backup preserved at: $bak" -InformationAction Continue }
       throw "Round-trip validation failed: our edits damaged the settings structure. File NOT modified."
     }
   } catch {
     Write-Error "Round-trip validation failed: $_"
-    if ($bak) { Write-Host "Backup preserved at: $bak" -ForegroundColor Yellow }
+    if ($bak) { Write-Information "Backup preserved at: $bak" -InformationAction Continue }
     throw "Cannot parse our generated JSON. This is a bug. File NOT modified.$(if ($bak) { " Backup: $bak" })"
   }
   
   if ((ShouldProcess -Target $Path -Action "Write updated settings.json (backup: $bak)")) {
     try {
       Write-Utf8NoBom -Path $Path -Text $json
-      Write-Host "UPDATED: $Path" -ForegroundColor Green
-      if ($bak) { Write-Host "BACKUP:  $bak" -ForegroundColor Yellow }
+      Write-Information "UPDATED: $Path" -InformationAction Continue
+      if ($bak) { Write-Information "BACKUP:  $bak" -InformationAction Continue }
       
       # Log changes for report
       $script:ChangeLog.SettingsFiles += @{
@@ -808,8 +876,8 @@ $script:ProfileMarkerEnd
   if ((ShouldProcess -Target $ProfilePath -Action "Write profile update (backup: $bak)")) {
     try {
       Write-Utf8NoBom -Path $ProfilePath -Text $out
-      Write-Host "PROFILE UPDATED: $ProfilePath" -ForegroundColor Cyan
-      if ($bak) { Write-Host "  BACKUP:       $bak" -ForegroundColor DarkGray }
+      Write-Information "PROFILE UPDATED: $ProfilePath" -InformationAction Continue
+      if ($bak) { Write-Information "  BACKUP:       $bak" -InformationAction Continue }
       
       # Log changes for report
       $action = if ($needsInsert) { "Added PSReadLine Ctrl+V binding block" } else { "Updated PSReadLine Ctrl+V binding block" }
@@ -820,7 +888,7 @@ $script:ProfileMarkerEnd
       }
     } catch {
       Write-Error "Failed to write profile file: $_"
-      if ($bak) { Write-Host "Backup preserved at: $bak" -ForegroundColor Yellow }
+      if ($bak) { Write-Information "Backup preserved at: $bak" -InformationAction Continue }
       throw
     }
   }
@@ -1065,25 +1133,25 @@ $script:ChangeLog = @{
   Profiles = @()
 }
 
-Write-Host ""
-Write-Host "===================================================================" -ForegroundColor Cyan
-Write-Host " Windows Terminal Safe Paste Configuration" -ForegroundColor Cyan
-Write-Host "===================================================================" -ForegroundColor Cyan
-Write-Host ""
+Write-Information "" -InformationAction Continue
+Write-Information "===================================================================" -InformationAction Continue
+Write-Information " Windows Terminal Safe Paste Configuration" -InformationAction Continue
+Write-Information "===================================================================" -InformationAction Continue
+Write-Information "" -InformationAction Continue
 
 if ($Rollback) {
-  Write-Host "ROLLBACK MODE: Restoring files from backups..." -ForegroundColor Yellow
-  Write-Host ""
+  Write-Information "ROLLBACK MODE: Restoring files from backups..." -InformationAction Continue
+  Write-Information "" -InformationAction Continue
 } else {
-  Write-Host "This script will:" -ForegroundColor White
-  Write-Host "  * Disable paste warnings in Windows Terminal" -ForegroundColor Gray
-  Write-Host "  * Unbind Ctrl+V in Windows Terminal (pass to shell)" -ForegroundColor Gray
-  Write-Host "  * Configure PSReadLine to handle Ctrl+V paste" -ForegroundColor Gray
-  Write-Host "  * Create timestamped backups before any changes" -ForegroundColor Gray
-  Write-Host ""
-  Write-Host "WARNING: Settings.json will lose comments/formatting (backed up)" -ForegroundColor Yellow
-  Write-Host "TIP: Close Windows Terminal Settings UI to avoid conflicts" -ForegroundColor Yellow
-  Write-Host ""
+  Write-Information "This script will:" -InformationAction Continue
+  Write-Information "  * Disable paste warnings in Windows Terminal" -InformationAction Continue
+  Write-Information "  * Unbind Ctrl+V in Windows Terminal (pass to shell)" -InformationAction Continue
+  Write-Information "  * Configure PSReadLine to handle Ctrl+V paste" -InformationAction Continue
+  Write-Information "  * Create timestamped backups before any changes" -InformationAction Continue
+  Write-Information "" -InformationAction Continue
+  Write-Information "WARNING: Settings.json will lose comments/formatting (backed up)" -InformationAction Continue
+  Write-Information "TIP: Close Windows Terminal Settings UI to avoid conflicts" -InformationAction Continue
+  Write-Information "" -InformationAction Continue
 }
 
 # Discover files
@@ -1091,12 +1159,11 @@ $wtFiles = Get-WTSettingsFiles
 $profiles = Get-TargetProfiles
 
 # Show what will be modified
-Write-Host "Files to be modified:" -ForegroundColor Cyan
+Write-Information "Files to be modified:" -InformationAction Continue
 
 $wtFileCount = @($wtFiles).Count
 if (-not $wtFiles -or $wtFileCount -eq 0) {
-  Write-Host "  Windows Terminal: " -NoNewline -ForegroundColor White
-  Write-Host "None found" -ForegroundColor Yellow
+  Write-Information "  Windows Terminal: None found" -InformationAction Continue
   $targets = @()
 } else {
   $targets = if ($AllTerminalSettings) {
@@ -1122,29 +1189,28 @@ if (-not $wtFiles -or $wtFileCount -eq 0) {
     }
   }
   
-  Write-Host "  Windows Terminal settings:" -ForegroundColor White
+  Write-Information "  Windows Terminal settings:" -InformationAction Continue
   foreach ($f in $targets) {
-    Write-Host "    - $f" -ForegroundColor Gray
+    Write-Information "    - $f" -InformationAction Continue
   }
   if (-not $AllTerminalSettings -and $wtFileCount -gt 1) {
-    Write-Host "    (Skipping $($wtFileCount - 1) other settings file(s) - use -AllTerminalSettings to patch all)" -ForegroundColor DarkGray
+    Write-Information "    (Skipping $($wtFileCount - 1) other settings file(s) - use -AllTerminalSettings to patch all)" -InformationAction Continue
   }
 }
 
 $profileCount = @($profiles).Count
 if ($profileCount -eq 0) {
-  Write-Host "  PowerShell profiles: " -NoNewline -ForegroundColor White
-  Write-Host "None (use -PatchPowerShellProfiles `$true)" -ForegroundColor DarkGray
+  Write-Information "  PowerShell profiles: None (use -PatchPowerShellProfiles `$true)" -InformationAction Continue
 } else {
-  Write-Host "  PowerShell profiles:" -ForegroundColor White
+  Write-Information "  PowerShell profiles:" -InformationAction Continue
   foreach ($p in $profiles) {
-    Write-Host "    - $p" -ForegroundColor Gray
+    Write-Information "    - $p" -InformationAction Continue
   }
 }
 
-Write-Host ""
-Write-Host "===================================================================" -ForegroundColor Cyan
-Write-Host ""
+Write-Information "" -InformationAction Continue
+Write-Information "===================================================================" -InformationAction Continue
+Write-Information "" -InformationAction Continue
 
 # Proceed with modifications
 $targetCount = @($targets).Count
@@ -1158,11 +1224,11 @@ foreach ($p in $profiles) {
   Ensure-ProfileBlock -ProfilePath $p
 }
 
-Write-Host ""
-Write-Host "===================================================================" -ForegroundColor Green
-Write-Host " [checkmark] Done" -ForegroundColor Green
-Write-Host "===================================================================" -ForegroundColor Green
-Write-Host ""
+Write-Information "" -InformationAction Continue
+Write-Information "===================================================================" -InformationAction Continue
+Write-Information " [checkmark] Done" -InformationAction Continue
+Write-Information "===================================================================" -InformationAction Continue
+Write-Information "" -InformationAction Continue
 
 if (-not $Rollback) {
   # Generate change report if any changes were made
@@ -1174,37 +1240,44 @@ if (-not $Rollback) {
     
     $reportFile = Write-ChangeReport -ReportPath $reportPath -Changes $script:ChangeLog
     if ($reportFile) {
-      Write-Host "CHANGE REPORT SAVED:" -ForegroundColor Cyan
-      Write-Host "  $reportFile" -ForegroundColor White
-      Write-Host ""
+      Write-Information "CHANGE REPORT SAVED:" -InformationAction Continue
+      Write-Information "  $reportFile" -InformationAction Continue
+      Write-Information "" -InformationAction Continue
     }
   }
   
-  Write-Host "NEXT STEPS:" -ForegroundColor Cyan
-  Write-Host "  1. Restart Windows Terminal (close all instances)" -ForegroundColor White
-  Write-Host "  2. Test Ctrl+V paste behavior in PowerShell" -ForegroundColor White
-  Write-Host ""
-  Write-Host "IMPORTANT NOTES:" -ForegroundColor Yellow
-  Write-Host "  * Settings.json now contains normalized JSON (comments removed)" -ForegroundColor Gray
-  Write-Host "  * Original files are preserved in .bak.* files" -ForegroundColor Gray
-  Write-Host "  * Settings UI may rewrite settings.json if it was open during changes" -ForegroundColor Gray
-  Write-Host ""
-  Write-Host "TO UNDO ALL CHANGES:" -ForegroundColor Cyan
-  Write-Host "  .\Set-TerminalPaste.ps1 -Rollback" -ForegroundColor White
+  Write-Information "NEXT STEPS:" -InformationAction Continue
+  Write-Information "  1. Restart Windows Terminal (close all instances)" -InformationAction Continue
+  Write-Information "  2. Test Ctrl+V paste behavior in PowerShell" -InformationAction Continue
+  Write-Information "" -InformationAction Continue
+  Write-Information "IMPORTANT NOTES:" -InformationAction Continue
+  Write-Information "  * Settings.json now contains normalized JSON (comments removed)" -InformationAction Continue
+  Write-Information "  * Original files are preserved in .bak.* files" -InformationAction Continue
+  Write-Information "  * Settings UI may rewrite settings.json if it was open during changes" -InformationAction Continue
+  Write-Information "" -InformationAction Continue
+  Write-Information "TO UNDO ALL CHANGES:" -InformationAction Continue
+  Write-Information "  .\Set-TerminalPaste.ps1 -Rollback" -InformationAction Continue
   if ($AllTerminalSettings) {
-    Write-Host "  (add -AllTerminalSettings to rollback all settings files)" -ForegroundColor DarkGray
+    Write-Information "  (add -AllTerminalSettings to rollback all settings files)" -InformationAction Continue
   }
   if ($AllPowerShellProfiles) {
-    Write-Host "  (add -AllPowerShellProfiles to rollback all profiles)" -ForegroundColor DarkGray
+    Write-Information "  (add -AllPowerShellProfiles to rollback all profiles)" -InformationAction Continue
   }
 } else {
-  Write-Host "Files have been restored from backups." -ForegroundColor Gray
-  Write-Host "Restart Windows Terminal for changes to take effect." -ForegroundColor Gray
+  Write-Information "Files have been restored from backups." -InformationAction Continue
+  Write-Information "Restart Windows Terminal for changes to take effect." -InformationAction Continue
 }
 
-Write-Host ""
+Write-Information "" -InformationAction Continue
 
 } # End of Set-TerminalPaste function
+
+# A script file must invoke the public function explicitly.  Dot-sourcing and
+# pasted/evaluated source are intentionally left side-effect free so callers
+# can load the function and choose when to run it.
+if ($PSCommandPath -and $MyInvocation.InvocationName -ne '.') {
+  Set-TerminalPaste @PSBoundParameters
+}
 
 # ===================================================================
 # USAGE EXAMPLES - Copy and paste these to run the function
@@ -1237,4 +1310,3 @@ Write-Host ""
 #   3. Then run: Set-TerminalPaste -WhatIf
 #   4. Then run: Set-TerminalPaste
 # ===================================================================
-

@@ -5,7 +5,6 @@
 Windows Terminal's default keybinding behavior can interfere with shell operations:
 
 - **Ctrl+V** is intercepted by Terminal, showing paste warnings and executing multi-line content line-by-line
-- **Ctrl+A** and **Ctrl+C** are bound to Terminal functions instead of shell functions  
 - Users expect classic console behavior where paste inserts text into the command buffer without auto-execution
 
 ## Solution Overview
@@ -13,10 +12,11 @@ Windows Terminal's default keybinding behavior can interfere with shell operatio
 This utility addresses the issues through a two-part approach:
 
 ### 1. Windows Terminal Configuration
-- Disables paste warnings (`multiLinePasteWarning: false`, `largePasteWarning: false`)
-- Unbinds problematic keys (Ctrl+V, Ctrl+A, Ctrl+C) by setting their `id` to `null`
+- Disables paste warnings in both schemas (`warning.multiLinePaste: "never"`, `warning.largePaste: false`, plus legacy warning names)
+- Unbinds Ctrl+V by setting its modern `keybindings` entry to `id: null` (or its legacy action to `command: "unbound"`)
 - Preserves Ctrl+Shift+V for Terminal-level paste operations
-- Supports both modern `actions`/`keybindings` format and legacy formats
+- Ensures Ctrl+Shift+A selects all terminal text
+- Supports both modern `actions`/`keybindings` format and legacy embedded-action formats
 
 ### 2. PowerShell Profile Integration
 - Adds PSReadLine configuration to handle Ctrl+V paste
@@ -67,7 +67,7 @@ Handles multiple Windows Terminal configuration formats:
 ### Keybinding Management
 - `Normalize-Key`: Standardizes key chord formatting
 - `Upsert-Keybind`: Adds or updates keybindings with override control
-- `Unbind-Key`: Sets keybinding `id` to `null` for both modern and legacy formats
+- `Unbind-Key`: Preserves an explicit null/unbound Ctrl+V mapping so Terminal defaults cannot return
 
 ### Profile Management
 - `Get-TargetProfiles`: Identifies correct PowerShell profile paths
@@ -111,7 +111,8 @@ Windows Terminal renders multi-line input differently from classic console:
 
 ### Automated Tests
 - JSONC parsing with comments and trailing commas
-- Keybinding manipulation for different formats
+- Keybinding manipulation for modern separate arrays and legacy embedded actions
+- Script-file entry point, conservative custom-binding preservation, and both warning schemas
 - Backup and restore operations
 - Parameter validation and error conditions
 

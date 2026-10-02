@@ -64,7 +64,7 @@ Each script should begin with a comment header containing:
 1. Run with `-WhatIf` to preview changes
 2. Apply changes and verify Terminal behavior
 3. Test paste functionality with multi-line content
-4. Verify keybinding behavior (Ctrl+V, Ctrl+A, Ctrl+C)
+4. Verify keybinding behavior (Ctrl+V, Ctrl+Shift+V, Ctrl+Shift+A)
 5. Test rollback to restore original settings
 
 ## Safety Guidelines

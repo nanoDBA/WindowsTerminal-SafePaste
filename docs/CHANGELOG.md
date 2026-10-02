@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support for both modern and legacy Windows Terminal settings formats
 - Conservative mode to preserve existing user keybindings
 - Comprehensive Pester test suite
-- Enhanced keybinding fixes for Ctrl+A and Ctrl+C conflicts
+- Enhanced keybinding handling for Ctrl+V, Ctrl+Shift+V, and Ctrl+Shift+A
 - `-WhatIf` and `-Confirm` support for safe operation
 - Detailed change reporting and audit trail
 
