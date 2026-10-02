@@ -98,10 +98,10 @@ Set-TerminalPaste -Rollback -AllTerminalSettings -AllPowerShellProfiles
 
 ### Windows Terminal Settings (`settings.json`)
 
-* Sets `multiLinePasteWarning: false`
-* Sets `largePasteWarning: false`
+* Disables paste warnings using current settings (`warning.multiLinePaste: "never"` and `warning.largePaste: false`) and legacy settings (`multiLinePasteWarning: false` and `largePasteWarning: false`)
 * Unbinds `Ctrl+V` at terminal layer (passes to PowerShell)
 * Ensures `Ctrl+Shift+V` is bound to terminal paste
+* Ensures `Ctrl+Shift+A` selects all terminal text, including scrollback
 
 **Note:** Settings.json will be normalized (comments/formatting removed).  Original is backed up automatically.
 
@@ -207,7 +207,7 @@ Use `-AllPowerShellProfiles` to explicitly patch both profile locations, or manu
 1. Ensure Windows Terminal Settings UI is closed
 2. Restart Windows Terminal completely (close all windows)
 3. Verify settings.json was actually modified (check backup timestamp)
-4. Check that `multiLinePasteWarning` and `largePasteWarning` are set to `false`
+4. Check that current `warning.multiLinePaste` and `warning.largePaste` settings are disabled; legacy warning settings are also written for older Terminal versions
 
 ### Multi-line paste still shows stacked prompts
 
@@ -224,15 +224,16 @@ Windows Terminal intercepts `Ctrl+V` at the terminal layer, showing warning dial
 
 ### The Solution
 
-1. **Disable warnings** - Set `multiLinePasteWarning` and `largePasteWarning` to `false`
+1. **Disable warnings** - Set current `warning.multiLinePaste` to `"never"` and `warning.largePaste` to `false`, plus the legacy warning settings
 2. **Unbind Ctrl+V** - Remove `Ctrl+V` binding from Terminal so it passes through to PowerShell
 3. **Configure PSReadLine** - Use `Insert() + AddLine()` to produce classic continuation prompts
 4. **Preserve Terminal paste** - Keep `Ctrl+Shift+V` for terminal-level paste operations
+5. **Select all terminal text** - Bind `Ctrl+Shift+A` to `selectAll`
 
 ### Technical Details
 
 * **JSONC parsing** - Custom parser handles comments and trailing commas (PowerShell's `ConvertFrom-Json` doesn't support JSONC)
-* **Schema compatibility** - Handles both modern "actions" schema and legacy "keybindings" schema
+* **Schema compatibility** - Handles modern separate `actions` and `keybindings` arrays, plus legacy keybindings embedded in `actions`
 * **Idempotent operations** - Safe to run multiple times.  The script adds a marked code block to your PowerShell profile (between `# >>> WT_SAFE_PASTE (managed) >>>` and `# <<< WT_SAFE_PASTE (managed) <<<` markers).  If you run the script again, it finds and updates that same block instead of adding duplicates.
 
   **Example scenario:** You run the script today, then update to a new version of the script next month.  Running the new version finds your existing managed block and updates it with any improvements, rather than leaving you with duplicate code blocks or conflicting configurations.
